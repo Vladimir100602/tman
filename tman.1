@@ -1,12 +1,12 @@
-.TH TMAN 1 "December 2026" "tman 0.2.0" "User Commands"
+.TH TMAN 1 "December 2026" "tman 0.3.0" "User Commands"
 .SH NAME
-tman \- translate and display manual pages in the terminal
+tman \- translate and display manual pages (or stdin) when native localization is missing
 .SH SYNOPSIS
 .B tman
 [\fIOPTIONS\fR] [\fISECTION\fR] \fIPAGE\fR
 .SH DESCRIPTION
 .B tman
-fetches manual pages via \fBman\fR(1), translates them using \fBcrow-translate\fR, caches the output locally, and displays it with syntax highlighting via \fBbat\fR(1) or \fBless\fR(1).
+checks if a native localized manual page is installed on the system. If available, it opens it directly; otherwise, it translates the English original via \fBcrow-translate\fR while preserving CLI flags, paths, and environment variables, caches the result locally, and displays it with syntax highlighting via \fBbat\fR(1) or \fBless\fR(1).
 .SH OPTIONS
 .TP
 .BR \-l ", " \-\-lang " " \fICODE\fR
@@ -16,10 +16,19 @@ Target language code (defaults to system locale).
 Translation engine: yandex, google, deepl, bing (default: yandex).
 .TP
 .BR \-f ", " \-\-force
-Force re-translation, ignoring cached files.
+Force machine translation even if native translation exists or cached.
+.TP
+.BR \-q ", " \-\-quiet
+Suppress status messages.
+.TP
+.BR \-\-no\-bat
+Disable bat syntax highlighting and use standard less pager.
 .TP
 .BR \-c ", " \-\-clear
 Clear all cached translations.
+.TP
+.BR \-\-list
+List all cached translations and their total size.
 .TP
 .BR \-h ", " \-\-help
 Display help message and exit.
@@ -28,12 +37,8 @@ Display help message and exit.
 Display version information and exit.
 .SH FILES
 .I ~/.cache/tman/
-Cache directory for translated manual pages.
+Cache directory for translated manual pages and stdin snippets.
 .SH SEE ALSO
 .BR man (1),
 .BR crow (1),
 .BR bat (1)
-
-.TP
-.BR \-\-list
-List all cached translations and their total size.

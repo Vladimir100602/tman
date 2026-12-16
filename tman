@@ -1,13 +1,47 @@
 #!/usr/bin/env python3
-import os, re, shutil, subprocess, sys, tempfile, argparse
+import hashlib, os, re, shutil, socket, subprocess, sys, argparse
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "tman")
+
+def info(msg, quiet):
+    if not quiet:
+        print(msg, file=sys.stderr)
+
+def is_online(timeout=1.5):
+    try:
+        with socket.create_connection(("1.1.1.1", 53), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+def unwrap_paragraphs(text):
+    lines = text.splitlines()
+    out, buf = [], ""
+    for line in lines:
+        s = line.strip()
+        if not s:
+            if buf:
+                out.append(buf)
+                buf = ""
+            out.append("")
+        elif (len(line) - len(s) >= 8) or re.match(r"^(-[a-zA-Z0-9-]|•|\*|\d+\.|[#\$>\{\}\[\]/])", s) or s.isupper() or re.match(r"^[a-zA-Z0-9_.-]+\(\d+\)", s):
+            if buf:
+                out.append(buf)
+                buf = ""
+            out.append(line)
+        else:
+            if buf:
+                buf += " " + s
+            else:
+                buf = line
+    if buf:
+        out.append(buf)
+    return "\n".join(out)
 
 def protect_tokens(text):
     tokens = []
-    # Маскируем длинные флаги (--force), короткие флаги (-f) и ссылки вида man(1)
-    pattern = re.compile(r"(?<![\w-])(--[a-zA-Z0-9][a-zA-Z0-9_-]*|-[a-zA-Z0-9]\b|[a-zA-Z0-9_.-]+\(\d+\))")
+    pattern = re.compile(r"(?<![\w-])(--[a-zA-Z0-9][a-zA-Z0-9_-]*|-[a-zA-Z0-9]\b|[a-zA-Z0-9_.-]+\(\d+\)|(?:/|~)[a-zA-Z0-9_./*-]+|\$\{?[A-Z0-9_]+\}?)")
     def repl(match):
         idx = len(tokens)
         tokens.append(match.group(0))
@@ -16,8 +50,7 @@ def protect_tokens(text):
 
 def restore_tokens(text, tokens):
     for idx, tok in enumerate(tokens):
-        # Учитываем, что переводчик может добавить пробелы вокруг @@ 0 @@
-        text = re.sub(rf"ZXQ\s*{idx}\s*K", lambda _: tok, text)
+        text = re.sub(rf"ZXQ\s*{idx}\s*K", lambda _: tok, text, flags=re.IGNORECASE)
     return text
 
 def split_chunks(text, limit=2800):
@@ -32,33 +65,135 @@ def split_chunks(text, limit=2800):
         chunks.append("".join(current))
     return chunks
 
+def has_native_translation(man_args, lang_short):
+    if not lang_short or lang_short in ("en", "c", "posix"):
+        return False
+    res = subprocess.run(["man", "-w", "-L", lang_short, *man_args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    if res.returncode != 0:
+        return False
+    path = res.stdout.strip()
+    return f"/man/{lang_short}" in path or f"/man/{lang_short}_" in path
+
+def translate_text(raw_text, target_lang, lang_arg, engine):
+    if not shutil.which("crow"):
+        print("Error: 'crow' (crow-translate) is not installed.", file=sys.stderr)
+        sys.exit(1)
+
+    masked_text, tokens = protect_tokens(unwrap_paragraphs(raw_text))
+    chunks = split_chunks(masked_text, 2800)
+
+    crow_cmd = ["crow", "-i", "-b", "-e", engine]
+    if lang_arg:
+        crow_cmd += ["-t", lang_arg]
+
+    translated_parts = []
+    for chunk in chunks:
+        res = subprocess.run(crow_cmd, input=chunk.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if res.returncode != 0 or not res.stdout.strip():
+            err_msg = [line for line in res.stderr.decode("utf-8", errors="replace").splitlines() if "Error" in line or "error" in line]
+            detail = f" ({err_msg[-1]})" if err_msg else ""
+            print(f"Error: translation failed on engine '{engine}'{detail}.", file=sys.stderr)
+            sys.exit(1)
+        translated_parts.append(res.stdout.decode("utf-8", errors="replace"))
+
+    return restore_tokens("\n".join(translated_parts), tokens)
+
+def show_output(text, cache_file=None, no_bat=False):
+    if not sys.stdout.isatty():
+        sys.stdout.write(text)
+        if not text.endswith("\n"):
+            sys.stdout.write("\n")
+        return
+
+    use_bat = (not no_bat) and bool(shutil.which("bat"))
+    if cache_file and use_bat:
+        subprocess.run(["bat", "-l", "man", "-p", cache_file])
+    elif use_bat:
+        subprocess.run(["bat", "-l", "man", "-p"], input=text.encode("utf-8"))
+    elif cache_file:
+        subprocess.run(["less", cache_file])
+    else:
+        subprocess.run(["less"], input=text.encode("utf-8"))
+
+def run_native_man(cmd_args, env, no_bat=False):
+    if not sys.stdout.isatty():
+        p_man = subprocess.Popen(cmd_args, stdout=subprocess.PIPE, env=env)
+        clean = subprocess.check_output(["col", "-bx"], stdin=p_man.stdout).decode("utf-8", errors="replace")
+        p_man.wait()
+        sys.stdout.write(clean)
+        sys.exit(p_man.returncode)
+    if no_bat:
+        env["MANPAGER"] = "less"
+    sys.exit(subprocess.run(cmd_args, env=env).returncode)
+
+
 def main():
-    parser = argparse.ArgumentParser(prog="tman", description="Translate and read man pages in the terminal")
+    parser = argparse.ArgumentParser(prog="tman", description="Translate man pages (or stdin) when native localization is missing")
     parser.add_argument("-l", "--lang", default="", help="Target language code (defaults to system locale)")
     parser.add_argument("-e", "--engine", default="yandex", help="Translation engine: yandex, google, deepl, bing")
-    parser.add_argument("-f", "--force", action="store_true", help="Force re-translation, ignoring cache")
+    parser.add_argument("-f", "--force", action="store_true", help="Force machine translation even if native translation exists or cached")
+    parser.add_argument("-q", "--quiet", action="store_true", help="Suppress status messages")
+    parser.add_argument("--no-bat", action="store_true", help="Disable bat syntax highlighting and use standard less pager")
     parser.add_argument("-c", "--clear", action="store_true", help="Clear all cached translations")
     parser.add_argument("--list", action="store_true", help="List cached translations")
     parser.add_argument("-v", "--version", action="version", version=f"tman {VERSION}")
-    parser.add_argument("man_args", nargs=argparse.REMAINDER, help="[SECTION] PAGE")
+    parser.add_argument("man_args", nargs="*", help="[SECTION] PAGE")
     args = parser.parse_args()
 
     if args.clear:
         if os.path.exists(CACHE_DIR):
             for f in os.listdir(CACHE_DIR):
-                os.remove(os.path.join(CACHE_DIR, f))
-        print("Cache cleared.")
+                if f.endswith(".txt"):
+                    os.remove(os.path.join(CACHE_DIR, f))
+        info("Cache cleared.", args.quiet)
         return
 
     if args.list:
-        if not os.path.exists(CACHE_DIR) or not os.listdir(CACHE_DIR):
-            print("Cache is empty.")
+        if not os.path.exists(CACHE_DIR):
+            info("Cache is empty.", args.quiet)
             return
-        files = sorted(os.listdir(CACHE_DIR))
+        files = sorted(f for f in os.listdir(CACHE_DIR) if f.endswith(".txt"))
+        if not files:
+            info("Cache is empty.", args.quiet)
+            return
         total = sum(os.path.getsize(os.path.join(CACHE_DIR, f)) for f in files)
         for f in files:
             print(f"  {f}")
-        print(f"Total: {len(files)} files ({total / 1024:.1f} KiB)")
+        info(f"Total: {len(files)} files ({total / 1024:.1f} KiB)", args.quiet)
+        return
+
+    raw_sys_lang = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or ""
+    sys_lang = raw_sys_lang.split(".")[0]
+    target_lang = args.lang or sys_lang or "en"
+    lang_short = target_lang.split("_")[0].split("-")[0].lower()
+
+    if lang_short in ("c", "posix"):
+        lang_short = "en"
+        target_lang = "en"
+
+    if not args.man_args and not sys.stdin.isatty():
+        stdin_text = sys.stdin.read()
+        if not stdin_text.strip():
+            sys.exit(0)
+        if lang_short == "en" and not args.force:
+            show_output(stdin_text, no_bat=args.no_bat)
+            return
+        if not is_online():
+            info("Offline: showing original stdin text.", args.quiet)
+            show_output(stdin_text, no_bat=args.no_bat)
+            return
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        h = hashlib.sha256(stdin_text.encode("utf-8")).hexdigest()[:12]
+        cache_file = os.path.join(CACHE_DIR, f"stdin_{h}_{target_lang}_{args.engine}.txt")
+        if args.force or not os.path.exists(cache_file):
+            info(f"Locale: {target_lang} | Translating stdin via {args.engine}...", args.quiet)
+            translated = translate_text(stdin_text, target_lang, args.lang, args.engine)
+            with open(cache_file, "w", encoding="utf-8") as f:
+                f.write(translated)
+        else:
+            info(f"Locale: {target_lang} (cached).", args.quiet)
+        with open(cache_file, "r", encoding="utf-8") as f:
+            show_output(f.read(), cache_file, no_bat=args.no_bat)
         return
 
     if not args.man_args:
@@ -68,41 +203,58 @@ def main():
     if subprocess.run(["man", "-w", *args.man_args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
         sys.exit(subprocess.run(["man", *args.man_args]).returncode)
 
+    if not args.lang and (not sys_lang or sys_lang.lower() in ("c", "posix")):
+        info(f"Locale: {raw_sys_lang or 'unset'} (English). Use -l <lang> to translate.", args.quiet)
+        env = os.environ.copy()
+        env["LC_ALL"] = "C.UTF-8"
+        run_native_man(["man", *args.man_args], env, no_bat=args.no_bat)
+
+    if not args.force and lang_short == "en":
+        info(f"Locale: {target_lang} (original manual).", args.quiet)
+        env = os.environ.copy()
+        env["LC_ALL"] = "C.UTF-8"
+        run_native_man(["man", *args.man_args], env, no_bat=args.no_bat)
+
+    if not args.force and has_native_translation(args.man_args, lang_short):
+        info(f"Locale: {target_lang} (native manual found).", args.quiet)
+        env = os.environ.copy()
+        if "." in raw_sys_lang and not args.lang:
+            env["LC_ALL"] = raw_sys_lang
+        else:
+            env["LC_ALL"] = f"{lang_short}_{lang_short.upper()}.UTF-8"
+        run_native_man(["man", "-L", lang_short, *args.man_args], env, no_bat=args.no_bat)
+
     os.makedirs(CACHE_DIR, exist_ok=True)
-    target_lang = args.lang or os.environ.get("LANG", "en").split(".")[0]
     safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", "_".join(args.man_args))
     cache_file = os.path.join(CACHE_DIR, f"{safe_name}_{target_lang}_{args.engine}.txt")
 
     if args.force or not os.path.exists(cache_file) or os.path.getsize(cache_file) == 0:
-        print(f"Translating ({args.engine} -> {target_lang})...", file=sys.stderr)
-        p_man = subprocess.Popen(["man", *args.man_args], stdout=subprocess.PIPE)
+        if not is_online():
+            info("Offline: showing original English manual.", args.quiet)
+            env = os.environ.copy()
+            env["LC_ALL"] = "C.UTF-8"
+            run_native_man(["man", *args.man_args], env, no_bat=args.no_bat)
+
+        info(f"Locale: {target_lang} | Translating via {args.engine}...", args.quiet)
+        env_c = os.environ.copy()
+        env_c["LC_ALL"] = "C.UTF-8"
+        p_man = subprocess.Popen(["man", *args.man_args], stdout=subprocess.PIPE, env=env_c)
         raw_text = subprocess.check_output(["col", "-bx"], stdin=p_man.stdout).decode("utf-8", errors="replace")
         p_man.wait()
 
-        masked_text, tokens = protect_tokens(raw_text)
-        chunks = split_chunks(masked_text, 2800)
-
-        crow_cmd = ["crow", "-i", "-b", "-e", args.engine]
-        if args.lang:
-            crow_cmd += ["-t", args.lang]
-
-        translated_parts = []
-        for chunk in chunks:
-            res = subprocess.run(crow_cmd, input=chunk.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            if res.returncode != 0 or not res.stdout.strip():
-                print(f"Error: translation failed on engine '{args.engine}'.", file=sys.stderr)
-                sys.exit(1)
-            translated_parts.append(res.stdout.decode("utf-8", errors="replace"))
-
-        final_text = restore_tokens("\n".join(translated_parts), tokens)
+        final_text = translate_text(raw_text, target_lang, args.lang, args.engine)
         with open(cache_file, "w", encoding="utf-8") as f:
             f.write(final_text)
-
-    if shutil.which("bat"):
-        subprocess.run(["bat", "-l", "man", "-p", cache_file])
     else:
-        subprocess.run(["less", cache_file])
+        info(f"Locale: {target_lang} (cached).", args.quiet)
+
+    with open(cache_file, "r", encoding="utf-8") as f:
+        show_output(f.read(), cache_file, no_bat=args.no_bat)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        sys.exit(130)
 
