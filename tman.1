@@ -1,0 +1,35 @@
+.TH TMAN 1 "December 2026" "tman 0.1.0" "User Commands"
+.SH NAME
+tman \- translate and display manual pages in the terminal
+.SH SYNOPSIS
+.B tman
+[\fIOPTIONS\fR] [\fISECTION\fR] \fIPAGE\fR
+.SH DESCRIPTION
+.B tman
+fetches manual pages via \fBman\fR(1), translates them using \fBcrow-translate\fR, caches the output locally, and displays it with syntax highlighting via \fBbat\fR(1) or \fBless\fR(1).
+.SH OPTIONS
+.TP
+.BR \-l ", " \-\-lang " " \fICODE\fR
+Target language code (defaults to system locale).
+.TP
+.BR \-e ", " \-\-engine " " \fIENGINE\fR
+Translation engine: yandex, google, deepl, bing (default: yandex).
+.TP
+.BR \-f ", " \-\-force
+Force re-translation, ignoring cached files.
+.TP
+.BR \-c ", " \-\-clear
+Clear all cached translations.
+.TP
+.BR \-h ", " \-\-help
+Display help message and exit.
+.TP
+.BR \-v ", " \-\-version
+Display version information and exit.
+.SH FILES
+.I ~/.cache/tman/
+Cache directory for translated manual pages.
+.SH SEE ALSO
+.BR man (1),
+.BR crow (1),
+.BR bat (1)

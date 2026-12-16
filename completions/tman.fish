@@ -1,0 +1,7 @@
+complete -c tman -w man
+complete -c tman -s l -l lang -d "Target language code" -x
+complete -c tman -s e -l engine -d "Translation engine" -xa "yandex google deepl bing"
+complete -c tman -s f -l force -d "Force re-translation"
+complete -c tman -s c -l clear -d "Clear translation cache"
+complete -c tman -s h -l help -d "Show help"
+complete -c tman -s v -l version -d "Show version"

@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+VERSION="0.1.0"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/tman"
+ENGINE="yandex"
+LANG_CODE=""
+FORCE=0
+
+usage() {
+    cat <<HELP
+tman $VERSION — перевод man-страниц в терминале
+
+Использование:
+  tman [ОПЦИИ] [РАЗДЕЛ] <КОМАНДА>
+
+Опции:
+  -l, --lang <код>      Язык перевода (по умолчанию: системный)
+  -e, --engine <движок> Движок перевода: yandex, google, deepl, bing (по умолчанию: yandex)
+  -f, --force           Перевести заново, игнорируя кэш
+  -c, --clear           Очистить весь кэш переводов
+  -h, --help            Показать эту справку
+  -v, --version         Показать версию
+HELP
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -l|--lang)
+            LANG_CODE="$2"
+            shift 2
+            ;;
+        -e|--engine)
+            ENGINE="$2"
+            shift 2
+            ;;
+        -f|--force)
+            FORCE=1
+            shift
+            ;;
+        -c|--clear)
+            rm -rf "${CACHE_DIR:?}"/*
+            echo "Кэш tman очищен."
+            exit 0
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -v|--version)
+            echo "tman $VERSION"
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            echo "Ошибка: неизвестный флаг '$1'" >&2
+            exit 1
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [[ $# -eq 0 ]]; then
+    usage >&2
+    exit 1
+fi
+
+if ! man -w "$@" >/dev/null 2>&1; then
+    man "$@"
+    exit $?
+fi
+
+mkdir -p "$CACHE_DIR"
+
+TARGET_LANG="${LANG_CODE:-${LANG%%.*}}"
+SAFE_NAME=$(printf "%s_" "$@" | sed 's/[^a-zA-Z0-9._-]/_/g')
+CACHE_FILE="$CACHE_DIR/${SAFE_NAME}${TARGET_LANG}_${ENGINE}.txt"
+
+if [[ "$FORCE" -eq 1 ]] || [[ ! -s "$CACHE_FILE" ]]; then
+    echo "Перевод страницы ($ENGINE -> $TARGET_LANG)..." >&2
+    TMP_DIR=$(mktemp -d)
+    trap 'rm -rf "$TMP_DIR"' EXIT
+
+    man "$@" | col -bx > "$TMP_DIR/full.txt"
+    split -C 3000 "$TMP_DIR/full.txt" "$TMP_DIR/part_"
+
+    : > "$TMP_DIR/out.txt"
+
+    CROW_ARGS=(-i -b -e "$ENGINE")
+    [[ -n "$LANG_CODE" ]] && CROW_ARGS+=(-t "$LANG_CODE")
+
+    for part in "$TMP_DIR"/part_*; do
+        if ! crow "${CROW_ARGS[@]}" < "$part" 2>/dev/null >> "$TMP_DIR/out.txt"; then
+            echo "Ошибка: сбой перевода на движке '$ENGINE'." >&2
+            exit 1
+        fi
+        echo "" >> "$TMP_DIR/out.txt"
+    done
+
+    if [[ ! -s "$TMP_DIR/out.txt" ]]; then
+        echo "Ошибка: переводчик вернул пустой результат." >&2
+        exit 1
+    fi
+
+    mv "$TMP_DIR/out.txt" "$CACHE_FILE"
+fi
+
+if command -v bat >/dev/null 2>&1; then
+    bat -l man -p "$CACHE_FILE"
+else
+    less "$CACHE_FILE"
+fi
