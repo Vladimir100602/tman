@@ -29,3 +29,14 @@ tman -c                   # Clear translation cache
 ## License
 
 MIT
+
+## Installation
+
+### Manual (Arch Linux)
+
+```bash
+git clone git@github.com:Vladimir100602/tman.git
+cd tman
+sudo install -Dm755 tman /usr/bin/tman
+sudo install -Dm644 tman.1 /usr/share/man/man1/tman.1
+```
