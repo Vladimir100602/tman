@@ -1,118 +1,108 @@
-#!/usr/bin/env bash
+#!/usr/bin/env python3
+import os, re, shutil, subprocess, sys, tempfile, argparse
 
-set -euo pipefail
+VERSION = "0.2.0"
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "tman")
 
-VERSION="0.1.0"
-CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/tman"
-ENGINE="yandex"
-LANG_CODE=""
-FORCE=0
+def protect_tokens(text):
+    tokens = []
+    # Маскируем длинные флаги (--force), короткие флаги (-f) и ссылки вида man(1)
+    pattern = re.compile(r"(?<![\w-])(--[a-zA-Z0-9][a-zA-Z0-9_-]*|-[a-zA-Z0-9]\b|[a-zA-Z0-9_.-]+\(\d+\))")
+    def repl(match):
+        idx = len(tokens)
+        tokens.append(match.group(0))
+        return f"ZXQ{idx}K"
+    return pattern.sub(repl, text), tokens
 
-usage() {
-    cat <<HELP
-tman $VERSION — перевод man-страниц в терминале
+def restore_tokens(text, tokens):
+    for idx, tok in enumerate(tokens):
+        # Учитываем, что переводчик может добавить пробелы вокруг @@ 0 @@
+        text = re.sub(rf"ZXQ\s*{idx}\s*K", lambda _: tok, text)
+    return text
 
-Использование:
-  tman [ОПЦИИ] [РАЗДЕЛ] <КОМАНДА>
+def split_chunks(text, limit=2800):
+    chunks, current, size = [], [], 0
+    for line in text.splitlines(keepends=True):
+        if size + len(line.encode("utf-8")) > limit and current:
+            chunks.append("".join(current))
+            current, size = [], 0
+        current.append(line)
+        size += len(line.encode("utf-8"))
+    if current:
+        chunks.append("".join(current))
+    return chunks
 
-Опции:
-  -l, --lang <код>      Язык перевода (по умолчанию: системный)
-  -e, --engine <движок> Движок перевода: yandex, google, deepl, bing (по умолчанию: yandex)
-  -f, --force           Перевести заново, игнорируя кэш
-  -c, --clear           Очистить весь кэш переводов
-  -h, --help            Показать эту справку
-  -v, --version         Показать версию
-HELP
-}
+def main():
+    parser = argparse.ArgumentParser(prog="tman", description="Translate and read man pages in the terminal")
+    parser.add_argument("-l", "--lang", default="", help="Target language code (defaults to system locale)")
+    parser.add_argument("-e", "--engine", default="yandex", help="Translation engine: yandex, google, deepl, bing")
+    parser.add_argument("-f", "--force", action="store_true", help="Force re-translation, ignoring cache")
+    parser.add_argument("-c", "--clear", action="store_true", help="Clear all cached translations")
+    parser.add_argument("--list", action="store_true", help="List cached translations")
+    parser.add_argument("-v", "--version", action="version", version=f"tman {VERSION}")
+    parser.add_argument("man_args", nargs=argparse.REMAINDER, help="[SECTION] PAGE")
+    args = parser.parse_args()
 
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        -l|--lang)
-            LANG_CODE="$2"
-            shift 2
-            ;;
-        -e|--engine)
-            ENGINE="$2"
-            shift 2
-            ;;
-        -f|--force)
-            FORCE=1
-            shift
-            ;;
-        -c|--clear)
-            rm -rf "${CACHE_DIR:?}"/*
-            echo "Кэш tman очищен."
-            exit 0
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        -v|--version)
-            echo "tman $VERSION"
-            exit 0
-            ;;
-        --)
-            shift
-            break
-            ;;
-        -*)
-            echo "Ошибка: неизвестный флаг '$1'" >&2
-            exit 1
-            ;;
-        *)
-            break
-            ;;
-    esac
-done
+    if args.clear:
+        if os.path.exists(CACHE_DIR):
+            for f in os.listdir(CACHE_DIR):
+                os.remove(os.path.join(CACHE_DIR, f))
+        print("Cache cleared.")
+        return
 
-if [[ $# -eq 0 ]]; then
-    usage >&2
-    exit 1
-fi
+    if args.list:
+        if not os.path.exists(CACHE_DIR) or not os.listdir(CACHE_DIR):
+            print("Cache is empty.")
+            return
+        files = sorted(os.listdir(CACHE_DIR))
+        total = sum(os.path.getsize(os.path.join(CACHE_DIR, f)) for f in files)
+        for f in files:
+            print(f"  {f}")
+        print(f"Total: {len(files)} files ({total / 1024:.1f} KiB)")
+        return
 
-if ! man -w "$@" >/dev/null 2>&1; then
-    man "$@"
-    exit $?
-fi
+    if not args.man_args:
+        parser.print_help(sys.stderr)
+        sys.exit(1)
 
-mkdir -p "$CACHE_DIR"
+    if subprocess.run(["man", "-w", *args.man_args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        sys.exit(subprocess.run(["man", *args.man_args]).returncode)
 
-TARGET_LANG="${LANG_CODE:-${LANG%%.*}}"
-SAFE_NAME=$(printf "%s_" "$@" | sed 's/[^a-zA-Z0-9._-]/_/g')
-CACHE_FILE="$CACHE_DIR/${SAFE_NAME}${TARGET_LANG}_${ENGINE}.txt"
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    target_lang = args.lang or os.environ.get("LANG", "en").split(".")[0]
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", "_".join(args.man_args))
+    cache_file = os.path.join(CACHE_DIR, f"{safe_name}_{target_lang}_{args.engine}.txt")
 
-if [[ "$FORCE" -eq 1 ]] || [[ ! -s "$CACHE_FILE" ]]; then
-    echo "Перевод страницы ($ENGINE -> $TARGET_LANG)..." >&2
-    TMP_DIR=$(mktemp -d)
-    trap 'rm -rf "$TMP_DIR"' EXIT
+    if args.force or not os.path.exists(cache_file) or os.path.getsize(cache_file) == 0:
+        print(f"Translating ({args.engine} -> {target_lang})...", file=sys.stderr)
+        p_man = subprocess.Popen(["man", *args.man_args], stdout=subprocess.PIPE)
+        raw_text = subprocess.check_output(["col", "-bx"], stdin=p_man.stdout).decode("utf-8", errors="replace")
+        p_man.wait()
 
-    man "$@" | col -bx > "$TMP_DIR/full.txt"
-    split -C 3000 "$TMP_DIR/full.txt" "$TMP_DIR/part_"
+        masked_text, tokens = protect_tokens(raw_text)
+        chunks = split_chunks(masked_text, 2800)
 
-    : > "$TMP_DIR/out.txt"
+        crow_cmd = ["crow", "-i", "-b", "-e", args.engine]
+        if args.lang:
+            crow_cmd += ["-t", args.lang]
 
-    CROW_ARGS=(-i -b -e "$ENGINE")
-    [[ -n "$LANG_CODE" ]] && CROW_ARGS+=(-t "$LANG_CODE")
+        translated_parts = []
+        for chunk in chunks:
+            res = subprocess.run(crow_cmd, input=chunk.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            if res.returncode != 0 or not res.stdout.strip():
+                print(f"Error: translation failed on engine '{args.engine}'.", file=sys.stderr)
+                sys.exit(1)
+            translated_parts.append(res.stdout.decode("utf-8", errors="replace"))
 
-    for part in "$TMP_DIR"/part_*; do
-        if ! crow "${CROW_ARGS[@]}" < "$part" 2>/dev/null >> "$TMP_DIR/out.txt"; then
-            echo "Ошибка: сбой перевода на движке '$ENGINE'." >&2
-            exit 1
-        fi
-        echo "" >> "$TMP_DIR/out.txt"
-    done
+        final_text = restore_tokens("\n".join(translated_parts), tokens)
+        with open(cache_file, "w", encoding="utf-8") as f:
+            f.write(final_text)
 
-    if [[ ! -s "$TMP_DIR/out.txt" ]]; then
-        echo "Ошибка: переводчик вернул пустой результат." >&2
-        exit 1
-    fi
+    if shutil.which("bat"):
+        subprocess.run(["bat", "-l", "man", "-p", cache_file])
+    else:
+        subprocess.run(["less", cache_file])
 
-    mv "$TMP_DIR/out.txt" "$CACHE_FILE"
-fi
+if __name__ == "__main__":
+    main()
 
-if command -v bat >/dev/null 2>&1; then
-    bat -l man -p "$CACHE_FILE"
-else
-    less "$CACHE_FILE"
-fi

@@ -5,3 +5,5 @@ complete -c tman -s f -l force -d "Force re-translation"
 complete -c tman -s c -l clear -d "Clear translation cache"
 complete -c tman -s h -l help -d "Show help"
 complete -c tman -s v -l version -d "Show version"
+
+complete -c tman -l list -d "List cached translations"
